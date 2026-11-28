@@ -171,26 +171,30 @@ function rgbaToSamples(rgba, w, h, colourType) {
 function encodeRgba(rgba, w, h) {
   const n = w * h;
   const colorMap = new Map();
-  let grey = true, allOpaque = true, firstAlpha = -1;
+  let grey = true, allOpaque = true;
   for (let i = 0; i < n; i++) {
     const o = i * 4, r = rgba[o], g = rgba[o + 1], b = rgba[o + 2], a = rgba[o + 3];
     if (r !== g || g !== b) grey = false;
     if (a !== 255) allOpaque = false;
-    if (firstAlpha < 0) firstAlpha = a;
-    colorMap.set((r << 24) | (g << 16) | (b << 8) | a, 1);
+    const key = (r << 24) | (g << 16) | (b << 8) | a;
+    colorMap.set(key, colorMap.has(key) ? colorMap.get(key) + 1 : 1);
   }
   const candidates = [];
+  const keyOf = (i) => (rgba[i * 4] << 24) | (rgba[i * 4 + 1] << 16) | (rgba[i * 4 + 2] << 8) | rgba[i * 4 + 3];
+  const mkPal = (ordered) => {
+    const lut = new Map(ordered.map((v, i) => [v, i]));
+    const idx = new Uint8Array(n);
+    for (let i = 0; i < n; i++) idx[i] = lut.get(keyOf(i));
+    const alphaArr = new Uint8Array(ordered.length);
+    for (let e = 0; e < ordered.length; e++) alphaArr[e] = ordered[e] & 0xff;
+    return { samples: idx, bpp: 1, colourType: 3, palette: ordered.slice(), trns: alphaArr };
+  };
   if (colorMap.size <= 256) {
     const entries = [...colorMap.keys()];
-    const lut = new Map(entries.map((v, i) => [v, i]));
-    const idx = new Uint8Array(n), alphaArr = new Uint8Array(entries.length);
-    for (let i = 0; i < n; i++) {
-      const o = i * 4;
-      const key = (rgba[o] << 24) | (rgba[o + 1] << 16) | (rgba[o + 2] << 8) | rgba[o + 3];
-      idx[i] = lut.get(key);
-    }
-    for (let e = 0; e < entries.length; e++) alphaArr[e] = entries[e] & 0xff;
-    candidates.push({ samples: idx, bpp: 1, colourType: 3, palette: entries, trns: alphaArr });
+    candidates.push(mkPal(entries));
+    candidates.push(mkPal([...colorMap.entries()].sort((a, b) => b[1] - a[1]).map((e) => e[0])));
+    const lum = (k) => { const r = k >>> 24, g = (k >>> 16) & 0xff, b = (k >>> 8) & 0xff; return r * 77 + g * 150 + b * 29; };
+    candidates.push(mkPal(entries.slice().sort((a, b) => lum(a) - lum(b))));
   }
   if (grey) candidates.push({ samples: array2ch(rgba, n), bpp: 2, colourType: 4, opaque: allOpaque, grey: true });
   if (grey && allOpaque) {
@@ -200,17 +204,35 @@ function encodeRgba(rgba, w, h) {
   }
   const ct = allOpaque ? 2 : 6;
   candidates.push({ samples: rgbaToSamples(rgba, w, h, ct), bpp: ct === 6 ? 4 : 3, colourType: ct, opaque: allOpaque });
+  if (!allOpaque) {
+    let trnsKey = -1, unique = true;
+    const oset = new Set();
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      const rgb = (rgba[o] << 16) | (rgba[o + 1] << 8) | rgba[o + 2];
+      if (rgba[o + 3] === 255) { oset.add(rgb); continue; }
+      if (trnsKey === -1) trnsKey = rgb; else if (trnsKey !== rgb) { unique = false; break; }
+    }
+    if (unique && trnsKey !== -1 && !oset.has(trnsKey)) candidates.push({ samples: rgbaToSamples(rgba, w, h, 2), bpp: 3, colourType: 2, trnsKey });
+  }
 
   let best = null;
   for (const cand of candidates) {
-    const bestRaw = filterAdaptive(cand.samples, w, h, cand.bpp);
-    const deflated = tryDeflate(bestRaw);
+    const raws = [];
+    for (let ft = 0; ft <= 4; ft++) raws.push(filterUniform(cand.samples, w, h, cand.bpp, ft));
+    raws.push(filterAdaptive(cand.samples, w, h, cand.bpp));
+    const deflated = pickDeflate(raws);
     const chunks = [['IHDR', ihdrOf(w, h, cand.colourType)]];
     if (cand.palette !== undefined) {
       const plte = new Uint8Array(cand.palette.length * 3);
       for (let e = 0; e < cand.palette.length; e++) { const v = cand.palette[e]; plte[e * 3] = v >>> 24; plte[e * 3 + 1] = (v >>> 16) & 0xff; plte[e * 3 + 2] = (v >>> 8) & 0xff; }
       chunks.push(['PLTE', plte]);
       if (cand.trns.some((a) => a !== 255)) chunks.push(['tRNS', cand.trns]);
+    }
+    if (cand.trnsKey !== undefined && cand.trnsKey !== -1) {
+      const t = new Uint8Array(6);
+      t[1] = cand.trnsKey >>> 16; t[3] = (cand.trnsKey >>> 8) & 0xff; t[5] = cand.trnsKey & 0xff;
+      chunks.push(['tRNS', t]);
     }
     chunks.push(['IDAT', deflated], ['IEND', new Uint8Array(0)]);
     const png = pngOf(chunks);
@@ -230,11 +252,22 @@ for (const id of readdirSync(I).sort()) {
   writeFileSync(join(O, id, 'image.png'), Buffer.from(out));
 }
 
-function tryDeflate(raw) {
+function pickDeflate(raws) {
   let best = null;
-  for (const strategy of [0, 1, 4]) {
-    const d = deflateSync(raw, { level: 9, strategy });
+  const sizes = new Float64Array(raws.length);
+  for (let i = 0; i < raws.length; i++) {
+    const d = deflateSync(raws[i], { level: 9, strategy: 0 });
+    sizes[i] = d.length;
     if (best === null || d.length < best.length) best = d;
+  }
+  const order = Array.from({ length: raws.length }, (_, i) => i).sort((a, b) => sizes[a] - sizes[b]);
+  const top = Math.min(2, order.length);
+  for (let k = 0; k < top; k++) {
+    const i = order[k];
+    for (const strat of [1, 4]) {
+      const d = deflateSync(raws[i], { level: 9, strategy: strat });
+      if (d.length < best.length) best = d;
+    }
   }
   return best;
 }
